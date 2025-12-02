@@ -1,10 +1,15 @@
 from flask import Flask, jsonify, request, redirect, url_for
-from datetime import datetime 
+from datetime import datetime
+import base64
+import json
+import os
+import secrets
+from urllib.parse import urlencode
+
+import pandas as pd
 import requests
-import os 
-import pandas as pd 
 from dotenv import load_dotenv
-from requests_toolbelt.multipart.encoder import MultipartEncoder # Para fazer upload do drive 
+from requests_toolbelt.multipart.encoder import MultipartEncoder  # Para fazer upload do drive
 
 # Carrega as variáveis de ambiente
 load_dotenv()
@@ -18,15 +23,19 @@ app = Flask(__name__)
 CLIENT_ID = os.getenv("CONTA_AZUL_CLIENT_ID")
 CLIENT_SECRET = os.getenv("CONTA_AZUL_CLIENT_SECRET")
 REDIRECT_URI = os.getenv("CONTA_AZUL_REDIRECT_URI") # Deve ser http://127.0.0.1:5000/callback
-AUTH_URL = "https://api.sandbox.contaazul.com/oauth2/auth"
-TOKEN_URL = "https://api.sandbox.contaazul.com/oauth2/token"
-BASE_API_URL = "https://api.sandbox.contaazul.com/v1"
+# Endpoints OAuth 2.0 - Sandbox (modo desenvolvimento/teste)
+# Para produção, use: https://auth.contaazul.com/oauth2/authorize
+AUTH_URL = "https://auth.contaazul.com/oauth2/authorize"
+TOKEN_URL = "https://auth.contaazul.com/oauth2/token"
+BASE_API_URL = "https://api-v2.contaazul.com/v1"
+
 # Variável global para o token de acesso. 
 ACCESS_TOKEN = None # Token de acesso da Conta Azul (curto prazo).
 REFRESH_TOKEN = None # Token de renovação da Conta Azul (longo prazo).
+OAUTH_STATE = None # Estado CSRF para proteção OAuth 2.0
 
 # Google Drive
-GOOGLE_CLIENT_ID = os.gentenv("GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
 GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI") # Deve ser http://127.0.0.1:5000/google_callback
 GOOGLE_DRIVE_TOKEN = None # Token do Google Drive
@@ -45,16 +54,21 @@ def refresh_conta_azul(refresh_token):
     
     if not refresh_token:
         raise Exception("Refresh Token não disponível.")
-        
+
+    # Monta o header Authorization: Basic base64(CLIENT_ID:CLIENT_SECRET)
+    basic_token = base64.b64encode(f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
+    headers = {
+        "Authorization": f"Basic {basic_token}",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+
     token_payload = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
-        "client_id": CLIENT_ID,
-        "client_secret": CLIENT_SECRET
     }
 
     try:
-        response = requests.post(TOKEN_URL, data=token_payload)
+        response = requests.post(TOKEN_URL, data=token_payload, headers=headers)
         response.raise_for_status()
         token_data = response.json()
         
@@ -114,10 +128,17 @@ def generate_excel(dados_json, tipo_relatorio):
     # Converte o JSON em um DataFrame e o salva como .xlsx
 
     # Tentativa de extrair a lista de itens, se o JSON for um objeto encapsulado
-    dados_para_df = dados_json.get('items') if isinstance(dados_json, dict) and 'items' in dados_json else dados_json
+    dados_para_df = (
+        dados_json.get("items")
+        if isinstance(dados_json, dict) and "items" in dados_json
+        else dados_json
+    )
 
-    if not isinstance(dados_para_df, dict):
-        print("[ERRO] Dados JSON não estão no formato de lista esperado. Criando DF vazio.")
+    # Esperamos uma lista de itens para montar o DataFrame
+    if not isinstance(dados_para_df, list):
+        print(
+            "[ALERTA] Dados JSON não estão no formato de lista esperado. Criando DF vazio."
+        )
         dados_para_df = []
     
     # Criação do DataFrame
@@ -145,13 +166,18 @@ def generate_excel(dados_json, tipo_relatorio):
 def upload_to_drive(caminho, nome, token_google):
     # Faz o upload do arquivo e remove o arquivo localmente. 
 
+    if not token_google:
+        raise Exception(
+            "Token do Google Drive não encontrado. Autentique primeiro em /google_auth."
+        )
+
     file_id = None
     url_final = 'ERRO_NAO_PROCESSADO'
 
     # Metadados do Google Drive
     metadata = {
-        'name': nome,
-        'mimeType': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        "name": nome,
+        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         # 'parents': ['ID_DA_PASTA']
     }
 
@@ -162,14 +188,18 @@ def upload_to_drive(caminho, nome, token_google):
         # Encoder para a requisição Multipart com os metadados e o conteúdo
         encoder = MultipartEncoder(
             fields={
-                'metadata': ('', metadata, 'application/json'),
-                'file': (nome, open(caminho, 'rb'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                "metadata": ("metadata", json.dumps(metadata), "application/json"),
+                "file": (
+                    nome,
+                    open(caminho, "rb"),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                ),
             }
         )
 
         headers_upload = {
-            'Authorization': f'Bearer: {token_google}',
-            'Content-Type': encoder.content_type
+            "Authorization": f"Bearer {token_google}",
+            "Content-Type": encoder.content_type,
         }
 
         # Faz o POST para o endpoint de upload
@@ -202,65 +232,62 @@ def upload_to_drive(caminho, nome, token_google):
 
 
 
-# -------------------- ROTAS DE AUTENTICAÇÃO OAUTH 2.0 (CONTA AZUL) --------------------------
-@app.route('/auth', methods=['GET'])
-def authenticate():
-    # 1. Inicia o fluxo de autenticação, redirecionando o Cliente para a Conta Azul. 
-    SCOPE = "public_profile"
-
-    if not CLIENT_ID:
-        return jsonify({"erro": "CLIENT_ID não configurado. Verifique o .env."}), 500
-    
-    auth_params = {
-        "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
+@app.route('/auth')
+def auth():
+    state = secrets.token_urlsafe(16)
+    params = {
         "response_type": "code",
-        "scope": SCOPE
-    }
-
-    auth_redirect = f"{AUTH_URL}?{'&'.join([f'{k}={v}' for k,v in auth_params.items()])}"
-
-    print(f"\n [INFO] Redirecionando para: {AUTH_URL}")
-    return redirect(auth_redirect)
-
-
-@app.route('/callback', methods=['GET'])
-def callback():
-    # 2. Recebe o código de autorização e o troca por um Token de Acesso.
-    global ACCESS_TOKEN
-
-    auth_code = request.args.get('code')
-
-    if not auth_code:
-        return jsonify({"erro": "Autenticação falhou: Código de autorização não recebido."}), 400
-
-    token_payload = {
-        "grant_type": "authorization_code",
-        "code": auth_code,
-        "redirect_uri": REDIRECT_URI,
         "client_id": CLIENT_ID,
-        "client_secret": CLIENT_SECRET
+        "redirect_uri": REDIRECT_URI,       
+        "state": state,
+        "scope": "openid profile aws.cognito.signin.user.admin"
+    }
+    url = AUTH_URL + "?" + requests.compat.urlencode(params)
+    return redirect(url)
+
+@app.route('/callback')
+def callback():
+    global ACCESS_TOKEN, REFRESH_TOKEN  # <– IMPORTANTE
+
+    code = request.args.get("code")
+    state = request.args.get("state")
+
+    if not code:
+        return "Erro: código não recebido", 400
+
+    # troca código por token
+    basic = base64.b64encode(f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
+    headers = {
+        "Authorization": f"Basic {basic}",
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+    data = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": REDIRECT_URI
     }
 
-    try:
-        response = request.post(TOKEN_URL, data=token_payload)
-        response.raise_for_status()
-        token_data = response.json()
+    resp = requests.post(TOKEN_URL, data=data, headers=headers)
+    if resp.status_code != 200:
+        return f"Falha ao trocar code por token: {resp.status_code} — {resp.text}", 500
 
-        ACCESS_TOKEN = token_data.get('access_token')
+    token_data = resp.json()
 
-        print(f"[SUCESSO] Token obtido. O Token expira em {token_data.get('expires_in')} minutos")
+    # ⚠️ AQUI é onde estava faltando
+    ACCESS_TOKEN = token_data.get("access_token")
+    REFRESH_TOKEN = token_data.get("refresh_token")
 
-        return jsonify({
-            "status": "Autenticação concluída com sucesso.",
-            "access_token_presente": bool(ACCESS_TOKEN),
-            "proximo_passo": "Agora você pode usar a rota POST /gerar_relatorio"
-        })
-    except requests.exceptions.RequestException as e:
-        print(f"[ERRO] Falha ao obter o Token: {e}")
-        return jsonify({"erro": "Falha na troca de código por token.", "detalhe": str(e)}), 500
+    print("[SUCESSO] Tokens da Conta Azul armazenados em memória.")
+    print("ACCESS_TOKEN presente?", bool(ACCESS_TOKEN))
+    print("REFRESH_TOKEN presente?", bool(REFRESH_TOKEN))
 
-
+    # Não é legal devolver o token inteiro em produção, mas pra dev isso ajuda
+    return jsonify({
+        "status": "Autenticação concluída e tokens armazenados em memória.",
+        "access_token_presente": bool(ACCESS_TOKEN),
+        "refresh_token_presente": bool(REFRESH_TOKEN),
+        "proximo_passo": "Agora você pode chamar /gerar_relatorio"
+    })
 
 @app.route('/refresh_ca_token', methods=['POST'])
 def refresh_token_ca():
@@ -345,54 +372,89 @@ def home():
         "instrucao": "Use a rota POST /gerar_relatorio para iniciar o processo."
     })
 
-@app.route('/', methods=['POST'])
+@app.route('/gerar_relatorio', methods=['GET', 'POST'])
 def gerar_relatorio():
-    # Recebe o pedido do Cliente e realiza a busca de dados, a geração do Excel e o salvamento em nuvem. 
+    global ACCESS_TOKEN, REFRESH_TOKEN, GOOGLE_DRIVE_TOKEN
 
-    global ACCESS_TOKEN
+    print(f"ACCESS_TOKEN: {ACCESS_TOKEN}")
+    print(f"REFRESH_TOKEN: {REFRESH_TOKEN}")
 
-    # 1. VALIDAÇÃO DA AUTENTICAÇÃO
-    if not ACCESS_TOKEN:
-        return jsonify({"erro": "Token de acesso não encontrado."})
-    
-    # 2. RECEBER E VALIDAR O PEDIDO DO CLIENTE.
-    try:
-        data = request.get_json()
-    except Exception:
-        return jsonify({"erro": "O corpo da requisição deve ser um JSON válido"})
-    
-    if not data or 'tipo_relatorio' not in data:
-        return jsonify({"erro": "É necessário informar 'tipo_relatorio' no corpo JSON."}), 400
+    if not ACCESS_TOKEN or not REFRESH_TOKEN:
+        return jsonify({
+            "erro": "Tokens da Conta Azul não encontrados.",
+            "detalhe": "Autentique primeiro na rota /auth para obter access_token e refresh_token."
+        }), 401
 
-    tipo_relatorio = data['tipo_relatorio'].lower()
+    # 1) Tentar pegar tipo_relatorio dependendo do método
+    tipo_relatorio = None
+
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        tipo_relatorio = (data.get('tipo_relatorio') or '').lower()
+    else:  # GET
+        tipo_relatorio = (request.args.get('tipo_relatorio') or '').lower()
+
+    if not tipo_relatorio:
+        return jsonify({
+            "erro": "É necessário informar 'tipo_relatorio'.",
+            "exemplos": {
+                "GET": "/gerar_relatorio?tipo_relatorio=contas_a_pagar",
+                "POST_JSON": {"tipo_relatorio": "contas_a_pagar"}
+            }
+        }), 400
 
     if tipo_relatorio not in ['contas_a_pagar', 'contas_a_receber']:
-        return jsonify({"erro": "Tipo de relatório inválido. Escolha 'contas_a_pagar' ou 'contas_a_receber'."}), 400
-    
+        return jsonify({
+            "erro": "Tipo de relatório inválido. Escolha 'contas_a_pagar' ou 'contas_a_receber'."
+        }), 400
+
     print(f"\n[INFO] Pedido recebido: Gerar relatório de {tipo_relatorio}")
 
     try:
-        # 3. BUSCAR DADOS NA CONTA AZUL
-        dados_api = obter_dados_conta_azul(tipo_relatorio, ACCESS_TOKEN)
+        # 3. BUSCAR DADOS NA CONTA AZUL (1ª tentativa)
+        try:
+            dados_api = obter_dados_conta_azul(tipo_relatorio, ACCESS_TOKEN)
+
+        except Exception as e_primeira:
+            print(f"[ALERTA] Falha na 1ª tentativa com access_token atual: {e_primeira}")
+            print("[INFO] Tentando renovar o token da Conta Azul com o refresh_token...")
+
+            try:
+                novo_token = refresh_conta_azul(REFRESH_TOKEN)
+                ACCESS_TOKEN = novo_token
+                dados_api = obter_dados_conta_azul(tipo_relatorio, ACCESS_TOKEN)
+                print("[SUCESSO] Requisição bem-sucedida após renovação do token.")
+            except Exception as e_segunda:
+                print(f"[ERRO] Falha ao renovar token ou refazer requisição: {e_segunda}")
+                return jsonify({
+                    "erro": "Falha ao buscar dados na Conta Azul mesmo após tentar renovar o token.",
+                    "detalhe": str(e_segunda)
+                }), 500
 
         # 4. TRATAMENTO E GERAÇÃO DO EXCEL
         caminho_do_excel = generate_excel(dados_api, tipo_relatorio)
         nome_arquivo = os.path.basename(caminho_do_excel)
 
-        # 5. SALVA NA NUVEM
+        # 5. SALVA NA NUVEM (ou comenta se ainda não estiver usando)
         url_drive = upload_to_drive(caminho_do_excel, nome_arquivo, GOOGLE_DRIVE_TOKEN)
 
-        # Resposta ao cliente
+        total_registros = len(
+            dados_api.get('items', []) if isinstance(dados_api, dict) else dados_api
+        )
+
         return jsonify({
-            'status': "Relatório processado e salvo no Google Drive",
-            'tipo_solicitado': tipo_relatorio,
-            "total_registros_processados": len(dados_api.get('items', []) if isinstance(dados_api, dict) else dados_api),
+            "status": "Relatório processado e salvo no Google Drive",
+            "tipo_solicitado": tipo_relatorio,
+            "total_registros_processados": total_registros,
             "link_relatorio_final": url_drive
         }), 200
 
     except Exception as e:
-        # Captura erros de busca, geração de excel ou upload
-        return jsonify({"erro": "Erro fatal ao processar a requisição", "detalhe": str(e)}), 500
+        print(f"[ERRO FATAL] {e}")
+        return jsonify({
+            "erro": "Erro fatal ao processar a requisição",
+            "detalhe": str(e)
+        }), 500
 
 
 # ------------------- INICIALIZAÇÃO DO SERVIDOR -------------------------------
